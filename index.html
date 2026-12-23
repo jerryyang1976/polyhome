@@ -218,6 +218,8 @@ function load(){
 var SB_URL="";
 var SB_KEY="";
 var cloudClient=null,cloudTimer=null,pushing=false;
+var cloudVerified=false;  /* 仅当成功拉取云端或确认云端为空后才为 true，防止断网时把本地数据推上云覆盖 */
+var offlineDirty=false;   /* 断网期间本机是否有改动 */
 
 function sbConfig(){
   let url=SB_URL,key=SB_KEY;
@@ -235,12 +237,22 @@ function cloudInit(){
 var lastWrite=null;
 function fmtClock(d){return String(d.getHours()).padStart(2,"0")+":"+String(d.getMinutes()).padStart(2,"0")+":"+String(d.getSeconds()).padStart(2,"0");}
 function setCloudStat(txt){const b=document.getElementById("cloudStat");if(b)b.textContent=txt;}
-function save(){
+function cacheLocal(){
   try{localStorage.setItem(KEY,JSON.stringify(db));}
-  catch(e){showStoreWarn("⚠ 本地缓存写入失败（照片较多时易触发空间上限）。云端同步不受影响，但本次修改在刷新后需从云端拉取。",true);}
-  if(cloudReady()){clearTimeout(cloudTimer);cloudTimer=setTimeout(cloudPush,800);}
+  catch(e){showStoreWarn("⚠ 本地缓存写入失败（照片较多时易触发空间上限）。云端同步不受影响，但断网时的改动可能无法保留。",true);}
 }
-db=load()||seed(); if(!load())save();
+function save(){
+  cacheLocal();
+  if(cloudReady()&&cloudVerified){
+    clearTimeout(cloudTimer);cloudTimer=setTimeout(()=>cloudPush(),800);
+  }else if(cloudReady()){
+    /* 未确认云端可用：只写本机缓存和离线快照，绝不上传覆盖云端 */
+    offlineDirty=true;
+    try{localStorage.setItem(KEY+"_offline",JSON.stringify(db));}catch(e){}
+    setCloudStat("☁ 离线草稿（未同步）");
+  }
+}
+db=load()||seed(); if(!load())cacheLocal();
 
 function showStoreWarn(html,danger,extraBtn){
   const el=document.getElementById("storeWarn");
@@ -250,8 +262,10 @@ function showStoreWarn(html,danger,extraBtn){
 }
 
 /* ============ 云端同步核心 ============ */
-async function cloudPush(attempt){
+async function cloudPush(attempt,initial){
   if(!cloudClient)return;
+  /* 关键守卫：未与云端建立权威关系前禁止写入，避免默认/离线数据覆盖云端 */
+  if(!cloudVerified&&!initial)return;
   attempt=attempt||0;
   if(pushing)return;
   pushing=true;
@@ -264,10 +278,10 @@ async function cloudPush(attempt){
     const el=document.getElementById("storeWarn");
     if(el&&el.innerHTML.indexOf("云端同步失败")>=0)el.innerHTML="";
   }catch(e){
-    if(attempt<2){setTimeout(()=>cloudPush(attempt+1),[1000,3000][attempt]);return;}
-    setCloudStat("☁ 同步失败");
-    showStoreWarn("⚠ 云端同步失败："+esc(e.message||e)+"。数据已暂存本机缓存，修复配置后点「立即同步」即可上传，不会丢失。",true,
-      '<button class="sw-ok" data-act="cloud-push">立即同步</button>');
+    if(attempt<2){setTimeout(()=>cloudPush(attempt+1,initial),[1000,3000][attempt]);return;}
+    setCloudStat("☁ 同步失败（本地已存）");
+    showStoreWarn("⚠ 云端同步失败："+esc(e.message||e)+"。改动已暂存本机，<b>不会覆盖云端</b>；恢复网络后点「重新连接云端」从云端拉取。",true,
+      '<button class="sw-ok" data-act="cloud-reconnect">重新连接云端</button>');
   }finally{pushing=false;}
 }
 async function cloudPull(needRender){
@@ -343,8 +357,9 @@ function cloudSaveCfg(){
   cloudStartup();
 }
 
-/* 启动：拉取云端数据（云端优先），云端为空则上传本地数据 */
+/* 启动：始终先拉取云端（云端为唯一权威），连不上绝不上传本地数据 */
 async function cloudStartup(){
+  cloudVerified=false;
   if(!cloudInit()){
     setCloudStat("☁ 未配置");
     try{if(!localStorage.getItem(KEY+"_sbhintDone")){
@@ -356,17 +371,49 @@ async function cloudStartup(){
   try{
     const row=await cloudPull(false);
     if(row){
-      save();
+      const hadOffline=offlineDirty;
+      db=row.data;
+      cacheLocal();
+      cloudVerified=true;
+      offlineDirty=false;
       setCloudStat("☁ 已同步"+(row.updated_at?"（云端更新于 "+new Date(row.updated_at).toLocaleString("zh-CN",{hour12:false})+"）":""));
       render();
+      if(hadOffline){
+        let snap=null;
+        try{snap=JSON.parse(localStorage.getItem(KEY+"_offline")||"null");}catch(e){}
+        if(snap&&Array.isArray(snap.items)){
+          showStoreWarn("已恢复云端数据（以云端为准）。断网期间本机改动<b>未覆盖云端</b>，已存为离线快照。<br>可选择合并离线新增物品，或忽略该快照。",false,
+            '<button class="sw-ok" data-act="cloud-merge-offline">合并离线改动</button><button class="sw-ok" data-act="cloud-drop-offline">忽略</button>');
+        }
+      }
     }else{
-      await cloudPush();
+      /* 仅当云端确实为空时，才允许把本机数据作为初始数据上传，无覆盖风险 */
+      cloudVerified=true;
+      await cloudPush(0,true);
     }
   }catch(e){
-    setCloudStat("☁ 连接失败");
-    showStoreWarn("⚠ 连接 Supabase 失败："+esc(e.message||e)+"。当前显示的是本机缓存数据；检查网络或点顶部按钮核对配置。",true,
-      '<button class="sw-ok" data-act="cloud-push">重试</button>');
+    cloudVerified=false;
+    setCloudStat("☁ 连接失败（离线）");
+    showStoreWarn("⚠ 连接 Supabase 失败："+esc(e.message||e)+"。当前显示本机缓存，<b>本机改动不会自动上传覆盖云端</b>；恢复网络后点右侧按钮重新从云端拉取。",true,
+      '<button class="sw-ok" data-act="cloud-reconnect">重新连接云端</button>');
   }
+}
+/* 合并离线快照（同名物品跳过，不覆盖云端原有内容） */
+function cloudMergeOffline(){
+  let snap=null;
+  try{snap=JSON.parse(localStorage.getItem(KEY+"_offline")||"null");}catch(e){}
+  if(!snap||!Array.isArray(snap.items)){showStoreWarn("没有可合并的离线快照。",true);return;}
+  const r=mergeItems(snap);
+  try{localStorage.removeItem(KEY+"_offline");}catch(e){}
+  offlineDirty=false;
+  save();render();
+  showStoreWarn("已把离线快照合并进当前数据（新增 "+r.added+" 件"+(r.skipped>0?"，跳过重复 "+r.skipped+" 件":"")+"），并同步至云端。","");
+}
+function cloudDropOffline(){
+  try{localStorage.removeItem(KEY+"_offline");}catch(e){}
+  offlineDirty=false;
+  showStoreWarn("已忽略离线快照，当前以云端数据为准。","");
+  setTimeout(()=>{const el=document.getElementById("storeWarn");if(el)el.innerHTML="";},4000);
 }
 cloudStartup();
 
@@ -960,6 +1007,9 @@ document.addEventListener("click",e=>{
     case "cloud-test":cloudTestConn();break;
     case "cloud-save":cloudSaveCfg();break;
     case "cloud-push":cloudPush();break;
+    case "cloud-reconnect":cloudStartup();break;
+    case "cloud-merge-offline":cloudMergeOffline();break;
+    case "cloud-drop-offline":cloudDropOffline();break;
     case "close-modal":closeModal();break;
     case "confirm-yes":if(_confirmCb&&_confirmCb.onYes)_confirmCb.onYes();_confirmCb=null;break;
     case "confirm-alt":if(_confirmCb&&_confirmCb.onAlt)_confirmCb.onAlt();_confirmCb=null;break;
